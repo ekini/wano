@@ -141,8 +141,8 @@ changed it, `Save profile` writes the profile.
 The `Profiles` list shows every profile in the config, ticking the ones that
 fit the connected outputs. Click one to edit it in the canvas — even a profile
 for a desk you are not at — and `Save profile` writes it back (under a new
-name renames it); `Apply` works when it describes the connected outputs. `Back
-to live` returns to the outputs as they are; the bin deletes a profile.
+name renames it); `Apply` works when it describes the connected outputs, and
+`Revert` only drops the edits, leaving the outputs alone. `Back to live` returns to the outputs as they are; the bin deletes a profile.
 
 ## Migrating from kanshi + sway `output` directives
 

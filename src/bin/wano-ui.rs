@@ -385,6 +385,15 @@ impl App {
         }
     }
 
+    /// Drop the edits. Only the live layout is applied again: a saved profile
+    /// may not have been applied in the first place.
+    fn revert(&mut self) {
+        self.drafts = self.base.clone();
+        if self.editing.is_none() {
+            self.apply();
+        }
+    }
+
     fn save(&mut self) {
         self.status = match self.write_profile() {
             Ok(()) => format!("saved profile {} to {}", self.name, self.path.display()),
@@ -495,8 +504,7 @@ impl App {
                 self.apply();
             }
             if ui.button("Revert").clicked() {
-                self.drafts = self.base.clone();
-                self.apply();
+                self.revert();
             }
         });
 
@@ -930,6 +938,19 @@ mod tests {
         assert_eq!((app.drafts[0].x, app.base[0].x), (200.0, 300.0));
         heads(&mut app, 400);
         assert_eq!((app.drafts[0].x, app.base[0].x), (400.0, 300.0));
+    }
+
+    #[test]
+    fn reverting_a_saved_profile_leaves_the_outputs_alone() {
+        let (tx, _rx) = channel::channel();
+        let (_utx, urx) = mpsc::channel();
+        let mut app = App::new("/nonexistent/config.toml".into(), vec![head_at(0)], tx, urx);
+        app.config.upsert(Profile { name: "desk".into(), outputs: vec![Output::from_head(&head_at(100), true)] });
+        app.edit("desk");
+        app.drafts[0].x = 500.0;
+        app.revert();
+        assert_eq!(app.drafts[0].x, 100.0);
+        assert!(!app.applied);
     }
 
     #[test]
