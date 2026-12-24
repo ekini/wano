@@ -185,14 +185,40 @@ impl Draft {
                 .find(|h| h.id == self.id)
                 .map_or_else(Output::default, |h| Output::keys(&h.id, with_serial)),
         };
-        Output {
+        let mut output = Output {
             enabled: self.enabled,
-            position: Some([self.x.round() as i32, self.y.round() as i32]),
+            position: Some(self.position()),
             scale: Some((self.scale * 1000.0).round() / 1000.0),
             mode: self.mode.map(|m| m.to_string()),
             transform: Some(transform_name(self.transform).to_string()),
             ..keys
+        };
+        // Settings nobody edited stay as they were written, absent ones included.
+        if let Some(entry) = &self.keys {
+            let loaded = Self::from_output(entry);
+            if self.position() == loaded.position() {
+                output.position = entry.position;
+            }
+            if self.scale == loaded.scale {
+                output.scale = entry.scale;
+            }
+            if self.mode == loaded.mode {
+                output.mode = entry.mode.clone();
+            }
+            if self.transform == loaded.transform {
+                output.transform = entry.transform.clone();
+            }
         }
+        output
+    }
+
+    fn position(&self) -> [i32; 2] {
+        [self.x.round() as i32, self.y.round() as i32]
+    }
+
+    /// Whether this moved from where its profile entry puts it.
+    fn moved(&self) -> bool {
+        self.keys.as_ref().is_some_and(|k| Self::from_output(k).position() != self.position())
     }
 
     /// Whether this is how the head is configured now, i.e. there is no edit to lose.
@@ -418,10 +444,14 @@ impl App {
     }
 
     fn profile(&self) -> Profile {
-        Profile {
-            name: self.name.trim().to_string(),
-            outputs: self.drafts.iter().map(|d| d.to_output(&self.heads, self.with_serial)).collect(),
+        let mut outputs: Vec<Output> = self.drafts.iter().map(|d| d.to_output(&self.heads, self.with_serial)).collect();
+        // Positions only mean something together: once one is arranged, pin them all.
+        if self.drafts.iter().any(Draft::moved) {
+            for (output, draft) in outputs.iter_mut().zip(&self.drafts) {
+                output.position = Some(draft.position());
+            }
         }
+        Profile { name: self.name.trim().to_string(), outputs }
     }
 
     fn write_profile(&mut self) -> Result<()> {
@@ -991,6 +1021,30 @@ mod tests {
         assert_eq!(back.mode, entry.mode);
         assert_eq!(back.transform, entry.transform);
         assert!(draft.to_output(&[], false).serial.is_none());
+    }
+
+    #[test]
+    fn settings_a_profile_leaves_out_stay_out_unless_edited() {
+        let entry = |connector: &str| Output {
+            connector: Some(connector.into()),
+            enabled: true,
+            mode: Some("nonsense".into()),
+            ..Output::default()
+        };
+        let (tx, _rx) = channel::channel();
+        let (_utx, urx) = mpsc::channel();
+        let mut app = App::new("/nonexistent/config.toml".into(), vec![], tx, urx);
+        let entries = vec![entry("DP-1"), entry("DP-2")];
+        app.config.upsert(Profile { name: "desk".into(), outputs: entries.clone() });
+        app.edit("desk");
+        assert_eq!(app.profile().outputs, entries);
+
+        app.drafts[0].scale = 2.0;
+        app.drafts[1].x = 960.0;
+        let outputs = app.profile().outputs;
+        assert_eq!((outputs[0].scale, outputs[1].scale), (Some(2.0), None));
+        assert_eq!((outputs[0].position, outputs[1].position), (Some([0, 0]), Some([960, 0])));
+        assert!(outputs[0].transform.is_none());
     }
 
     /// Every enabled output shares an edge with another one, and none overlap.
