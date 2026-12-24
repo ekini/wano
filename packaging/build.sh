@@ -9,7 +9,7 @@
 #   packaging/build.sh store <args>     any other snapcraft command: login, register wano, status wano
 set -eu
 
-RUST=1.90.0
+RUST=1.95.0
 BUILDER=wano-build
 SNAPCRAFT=ghcr.io/canonical/snapcraft:8_core24
 
