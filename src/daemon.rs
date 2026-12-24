@@ -1,6 +1,7 @@
 //! Reapply the matching profile when the set of connected outputs changes.
 
 use std::cell::Cell;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -54,7 +55,11 @@ pub fn run(path: PathBuf) -> Result<()> {
         }
         Err(e) => error!("config watch failed: {e}"),
     })?;
-    if let Err(e) = watcher.watch(&watched, RecursiveMode::NonRecursive) {
+    // The directory may not exist until the first save, which must not be missed.
+    let watching = fs::create_dir_all(&watched)
+        .map_err(notify::Error::from)
+        .and_then(|()| watcher.watch(&watched, RecursiveMode::NonRecursive));
+    if let Err(e) = watching {
         warn!("not watching {}: {e}", watched.display());
     }
 
