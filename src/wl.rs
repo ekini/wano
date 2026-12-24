@@ -280,6 +280,9 @@ pub struct OutputState {
     serial: u32,
     /// Bumped on every `done` event, i.e. once per complete output-state update.
     pub generation: u64,
+    /// Bumped whenever an output connects, so a replug shows even when the same
+    /// outputs come back.
+    pub arrivals: u64,
     pending_config: Option<ZwlrOutputConfigurationV1>,
     apply_outcome: Option<ApplyOutcome>,
 }
@@ -519,6 +522,7 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for OutputState {
     ) {
         match event {
             zwlr_output_manager_v1::Event::Head { head } => {
+                state.arrivals += 1;
                 state.head_order.push(head.id());
                 state.heads.insert(head.id(), RawHead::new(head));
             }

@@ -15,9 +15,9 @@ use crate::config::{Config, Output};
 use crate::matching::{best_match, fingerprint};
 use crate::wl::{ApplyOutcome, HeadId, OutputState, Wayland};
 
-/// The connected outputs last acted on, and what the matching profile said about
-/// them.
-type Applied = (Vec<HeadId>, Option<Vec<Output>>);
+/// The connected outputs last acted on, the arrival count at the time, and what
+/// the matching profile said about them.
+type Applied = (Vec<HeadId>, u64, Option<Vec<Output>>);
 
 #[derive(Debug, Clone, Copy)]
 enum Wake {
@@ -158,7 +158,7 @@ fn apply_matching(
         return;
     }
     let matched = best_match(config, &snapshot.heads);
-    let current = (fingerprint(&snapshot.heads), matched.as_ref().map(|m| m.profile.outputs.clone()));
+    let current = (fingerprint(&snapshot.heads), state.arrivals, matched.as_ref().map(|m| m.profile.outputs.clone()));
     if applied.as_ref() == Some(&current) {
         return;
     }
