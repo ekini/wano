@@ -135,8 +135,8 @@ Footprints are the compositor's own logical sizes — scale snapped to 120ths, t
 division truncated — because a footprint even three pixels out is a strip of one
 screen showing up on the other. The side panel sets
 enable/disable, scale, mode and transform for the selected output. `Apply`
-changes the live layout, `Revert` puts back the layout from when the GUI
-started, `Save profile` writes the profile.
+changes the live layout, `Revert` puts back the layout from before the GUI
+changed it, `Save profile` writes the profile.
 
 The `Profiles` list shows every profile in the config, ticking the ones that
 fit the connected outputs. Click one to edit it in the canvas — even a profile

@@ -195,6 +195,13 @@ impl Draft {
         }
     }
 
+    /// Whether this is how the head is configured now, i.e. there is no edit to lose.
+    fn is_live(&self, head: &Head) -> bool {
+        let live = Self::from_head(head);
+        let layout = |d: &Self| (d.x.round(), d.y.round(), quantized_scale(d.scale), d.mode, d.transform);
+        self.id == live.id && self.enabled == live.enabled && (!self.enabled || layout(self) == layout(&live))
+    }
+
     /// The live head this output stands for, if one is connected.
     fn head<'a>(&self, heads: &'a [Head]) -> Option<&'a Head> {
         match &self.keys {
@@ -243,8 +250,10 @@ struct App {
     requests: channel::Sender<Request>,
     updates: mpsc::Receiver<Update>,
     heads: Vec<Head>,
-    /// State at launch, for Revert.
+    /// State before this GUI first applied anything, for Revert.
     base: Vec<Draft>,
+    /// Whether this GUI has applied anything since `base` was taken.
+    applied: bool,
     drafts: Vec<Draft>,
     selected: usize,
     /// Zoom and pan of the canvas, held still while something is being dragged.
@@ -279,6 +288,7 @@ impl App {
             updates,
             heads,
             base: drafts.clone(),
+            applied: false,
             drafts,
             selected: 0,
             view: None,
@@ -297,6 +307,7 @@ impl App {
 
     fn load(&mut self, drafts: Vec<Draft>) {
         self.base = drafts.clone();
+        self.applied = false;
         self.drafts = drafts;
         self.slides.clear();
         self.selected = 0;
@@ -325,13 +336,24 @@ impl App {
         while let Ok(update) = self.updates.try_recv() {
             match update {
                 Update::Heads(heads) => {
-                    // Keep the edits in progress unless the outputs themselves changed.
+                    // Follow the live layout, but keep the edits in progress unless
+                    // the outputs themselves changed.
+                    let unedited = self.drafts.iter().all(|d| self.heads.iter().any(|h| d.is_live(h)));
                     self.heads = heads;
+                    if self.editing.is_some() {
+                        continue;
+                    }
                     let same: Vec<&HeadId> = self.heads.iter().map(|h| &h.id).collect();
-                    if self.editing.is_none()
-                        && (self.drafts.len() != same.len() || !self.drafts.iter().all(|d| same.contains(&&d.id)))
-                    {
+                    if self.drafts.len() != same.len() || !self.drafts.iter().all(|d| same.contains(&&d.id)) {
                         self.edit_live();
+                        continue;
+                    }
+                    let live: Vec<Draft> = self.heads.iter().map(Draft::from_head).collect();
+                    if !self.applied {
+                        self.base = live.clone();
+                    }
+                    if unedited {
+                        self.drafts = live;
                     }
                 }
                 Update::Outcome(ApplyOutcome::Succeeded) => self.status = "applied".into(),
@@ -354,6 +376,7 @@ impl App {
         };
         match settings {
             Ok(settings) => {
+                self.applied = true;
                 if self.requests.send(Request::Apply(settings)).is_err() {
                     self.status = "the wayland connection is gone".into();
                 }
@@ -868,6 +891,45 @@ mod tests {
         assert_eq!(app.status, format!("saved profile desk to {}", path.display()));
         assert_eq!(app.config.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["desk"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn head_at(x: i32) -> Head {
+        let mode = wano::wl::Mode { width: 1920, height: 1080, refresh: 60_000, preferred: true };
+        Head {
+            id: HeadId { connector: "DP-1".into(), ..HeadId::default() },
+            description: String::new(),
+            modes: vec![mode],
+            enabled: true,
+            current_mode: Some(mode),
+            position: (x, 0),
+            scale: 1.0,
+            transform: Transform::Normal,
+        }
+    }
+
+    #[test]
+    fn the_live_view_follows_outside_changes_but_keeps_edits() {
+        let (tx, _rx) = channel::channel();
+        let (updates, urx) = mpsc::channel();
+        let mut app = App::new("/nonexistent/config.toml".into(), vec![head_at(0)], tx, urx);
+        let heads = |app: &mut App, x| {
+            updates.send(Update::Heads(vec![head_at(x)])).unwrap();
+            app.drain();
+        };
+
+        heads(&mut app, 100);
+        assert_eq!((app.drafts[0].x, app.base[0].x), (100.0, 100.0));
+
+        app.drafts[0].x = 200.0;
+        heads(&mut app, 300);
+        assert_eq!((app.drafts[0].x, app.base[0].x), (200.0, 300.0));
+
+        // Its own change is not what Revert goes back to.
+        app.apply();
+        heads(&mut app, 200);
+        assert_eq!((app.drafts[0].x, app.base[0].x), (200.0, 300.0));
+        heads(&mut app, 400);
+        assert_eq!((app.drafts[0].x, app.base[0].x), (400.0, 300.0));
     }
 
     #[test]
