@@ -371,9 +371,11 @@ impl App {
     }
 
     fn delete(&mut self, name: &str) {
-        let mut config = self.config.clone();
-        config.remove(name);
-        self.status = match config.save(&self.path) {
+        let removed = Config::load(&self.path).and_then(|mut config| {
+            config.remove(name);
+            config.save(&self.path)
+        });
+        self.status = match removed {
             Ok(()) => format!("deleted profile {name}"),
             Err(e) => format!("{e:#}"),
         };
@@ -865,6 +867,23 @@ mod tests {
         app.save();
         assert_eq!(app.status, format!("saved profile desk to {}", path.display()));
         assert_eq!(app.config.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["desk"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_keeps_profiles_saved_since_the_gui_loaded() {
+        let dir = std::env::temp_dir().join(format!("wano-ui-delete-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let profile = |name: &str| Profile { name: name.into(), outputs: vec![] };
+        let mut config = Config { profiles: vec![profile("a"), profile("b")] };
+        config.save(&path).unwrap();
+        let (tx, _rx) = channel::channel();
+        let (_utx, urx) = mpsc::channel();
+        let mut app = App::new(path.clone(), vec![], tx, urx);
+        config.upsert(profile("new"));
+        config.save(&path).unwrap();
+        app.delete("a");
+        assert_eq!(app.config.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["b", "new"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
