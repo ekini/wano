@@ -43,24 +43,29 @@ pub fn run(path: PathBuf) -> Result<()> {
     // Watch the directory rather than the file: a rename-into-place (what
     // Config::save and most editors do) would break a watch on the file itself.
     // Everything else in that directory has to be filtered back out, or an
-    // unrelated file would trigger a reload.
-    let watched = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    // unrelated file would trigger a reload. A symlinked config changes where it
+    // points, so that is watched too.
+    let mut watched_files = vec![path.clone()];
+    watched_files.extend(fs::canonicalize(&path).ok().filter(|real| *real != path));
+    let watched_dirs: Vec<PathBuf> =
+        watched_files.iter().map(|f| f.parent().unwrap_or(Path::new(".")).to_path_buf()).collect();
     let watch_tx = tx.clone();
-    let watched_file = path.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
         Ok(event) => {
-            if wrote(&event) && event.paths.iter().any(|p| p == &watched_file) {
+            if wrote(&event) && event.paths.iter().any(|p| watched_files.contains(p)) {
                 let _ = watch_tx.send(Wake::Reload);
             }
         }
         Err(e) => error!("config watch failed: {e}"),
     })?;
     // The directory may not exist until the first save, which must not be missed.
-    let watching = fs::create_dir_all(&watched)
-        .map_err(notify::Error::from)
-        .and_then(|()| watcher.watch(&watched, RecursiveMode::NonRecursive));
-    if let Err(e) = watching {
-        warn!("not watching {}: {e}", watched.display());
+    for dir in &watched_dirs {
+        let watching = fs::create_dir_all(dir)
+            .map_err(notify::Error::from)
+            .and_then(|()| watcher.watch(dir, RecursiveMode::NonRecursive));
+        if let Err(e) = watching {
+            warn!("not watching {}: {e}", dir.display());
+        }
     }
 
     // calloop 0.14's own signal source needs an unpublished nix, so signals go

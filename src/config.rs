@@ -81,10 +81,12 @@ impl Config {
         Self::parse(&Self::read(path)?).with_context(|| format!("in {}", path.display()))
     }
 
-    /// Write via a temporary file so a reader never sees a half-written config.
+    /// Write via a temporary file so a reader never sees a half-written config. A
+    /// symlinked config is written where it points, so the link survives.
     pub fn save(&self, path: &Path) -> Result<()> {
         // Not to_string_pretty: that explodes `position` across four lines.
         let text = toml::to_string(self).context("serializing config")?;
+        let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
@@ -281,6 +283,19 @@ mod tests {
         assert_eq!(profile.outputs.len(), 2);
         assert_eq!(profile.outputs[0].mode.as_deref(), Some("1920x1080@60.000"));
         assert_eq!(profile.outputs[1].connector.as_deref(), Some("eDP-1"));
+    }
+
+    #[test]
+    fn saving_keeps_a_symlinked_config_a_symlink() {
+        let dir = std::env::temp_dir().join(format!("wano-symlink-{}", std::process::id()));
+        fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let (link, target) = (dir.join("config.toml"), dir.join("dotfiles/wano.toml"));
+        fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink("dotfiles/wano.toml", &link).unwrap();
+        Config { profiles: vec![Profile { name: "a".into(), outputs: vec![] }] }.save(&link).unwrap();
+        assert!(link.is_symlink());
+        assert!(Config::load(&target).unwrap().profile("a").is_some());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
