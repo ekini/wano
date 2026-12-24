@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::matching::match_profile;
 use crate::wl::{
     Head, HeadId, ModeSpec, OutputSetting, Snapshot, UNKNOWN, quantized_scale, transform_from_name, transform_name,
 };
@@ -180,10 +181,10 @@ pub fn profile_from_snapshot(name: &str, snapshot: &Snapshot, with_serial: bool)
     }
 }
 
-/// A stable, readable name for the current set of outputs, e.g. `p2723qe-edp-1`.
-pub fn suggested_name(snapshot: &Snapshot) -> String {
-    let mut parts: Vec<String> = snapshot
-        .heads
+/// A stable, readable name for the current set of outputs, e.g. `p2723qe-edp-1`,
+/// numbered when a profile for other outputs already has it.
+pub fn suggested_name(config: &Config, heads: &[Head]) -> String {
+    let mut parts: Vec<String> = heads
         .iter()
         .map(|h| {
             let raw = if is_internal(&h.id.connector) || h.id.model.is_empty() || h.id.model == UNKNOWN {
@@ -200,7 +201,14 @@ pub fn suggested_name(snapshot: &Snapshot) -> String {
         .filter(|s| !s.is_empty())
         .collect();
     parts.sort();
-    if parts.is_empty() { "profile".to_string() } else { parts.join("_") }
+    let base = if parts.is_empty() { "profile".to_string() } else { parts.join("_") };
+    let mut name = base.clone();
+    let mut n = 1;
+    while config.profile(&name).is_some_and(|p| match_profile(p, heads).is_none()) {
+        n += 1;
+        name = format!("{base}-{n}");
+    }
+    name
 }
 
 #[cfg(test)]
@@ -304,10 +312,16 @@ mod tests {
 
     #[test]
     fn suggested_name_is_stable_and_slugged() {
-        let snapshot = Snapshot {
-            serial: 1,
-            heads: vec![head("eDP-1", "x", "y", "z"), head("DP-2", "Dell Inc.", "DELL P2723QE", "7HD1XY3")],
-        };
-        assert_eq!(suggested_name(&snapshot), "dell-p2723qe_edp-1");
+        let heads = [head("eDP-1", "x", "y", "z"), head("DP-2", "Dell Inc.", "DELL P2723QE", "7HD1XY3")];
+        assert_eq!(suggested_name(&Config::default(), &heads), "dell-p2723qe_edp-1");
+    }
+
+    #[test]
+    fn suggested_name_does_not_take_another_desk_s_profile() {
+        let desk = |serial| vec![head("DP-2", "Dell Inc.", "DELL P2723QE", serial)];
+        let mut config = Config::default();
+        config.upsert(profile_from_snapshot("dell-p2723qe", &Snapshot { serial: 1, heads: desk("A") }, true));
+        assert_eq!(suggested_name(&config, &desk("A")), "dell-p2723qe");
+        assert_eq!(suggested_name(&config, &desk("B")), "dell-p2723qe-2");
     }
 }

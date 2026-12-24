@@ -15,7 +15,7 @@ use wayland_client::protocol::wl_output::Transform;
 use wano::config::{Config, Output, Profile, suggested_name};
 use wano::matching::{best_match, describes, match_profile};
 use wano::wl::{
-    ApplyOutcome, Head, HeadId, ModeSpec, OutputSetting, OutputState, Snapshot, TRANSFORMS, Wayland, logical_size,
+    ApplyOutcome, Head, HeadId, ModeSpec, OutputSetting, OutputState, TRANSFORMS, Wayland, logical_size,
     quantized_scale, rotated, transform_from_name, transform_name,
 };
 
@@ -272,7 +272,7 @@ impl App {
         let config = Config::load(&path).unwrap_or_default();
         let name = best_match(&config, &heads)
             .map(|m| m.profile.name.clone())
-            .unwrap_or_else(|| suggested_name(&Snapshot { serial: 0, heads: heads.clone() }));
+            .unwrap_or_else(|| suggested_name(&config, &heads));
         Self {
             path,
             requests,
@@ -316,7 +316,7 @@ impl App {
         self.editing = None;
         self.name = best_match(&self.config, &self.heads)
             .map(|m| m.profile.name.clone())
-            .unwrap_or_else(|| suggested_name(&Snapshot { serial: 0, heads: self.heads.clone() }));
+            .unwrap_or_else(|| suggested_name(&self.config, &self.heads));
         self.with_serial = true;
         self.load(self.heads.iter().map(Draft::from_head).collect());
     }
@@ -326,16 +326,13 @@ impl App {
             match update {
                 Update::Heads(heads) => {
                     // Keep the edits in progress unless the outputs themselves changed.
-                    let same: Vec<&HeadId> = heads.iter().map(|h| &h.id).collect();
-                    if self.editing.is_none()
-                        && (self.drafts.len() != heads.len() || !self.drafts.iter().all(|d| same.contains(&&d.id)))
-                    {
-                        self.drafts = heads.iter().map(Draft::from_head).collect();
-                        self.base = self.drafts.clone();
-                        self.slides.clear();
-                        self.selected = 0;
-                    }
                     self.heads = heads;
+                    let same: Vec<&HeadId> = self.heads.iter().map(|h| &h.id).collect();
+                    if self.editing.is_none()
+                        && (self.drafts.len() != same.len() || !self.drafts.iter().all(|d| same.contains(&&d.id)))
+                    {
+                        self.edit_live();
+                    }
                 }
                 Update::Outcome(ApplyOutcome::Succeeded) => self.status = "applied".into(),
                 Update::Outcome(ApplyOutcome::Failed) => self.status = "the compositor rejected it".into(),
