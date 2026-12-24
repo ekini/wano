@@ -468,6 +468,7 @@ impl Wayland {
     pub fn apply(&mut self, settings: &[OutputSetting]) -> Result<()> {
         for _ in 0..2 {
             let qh = self.queue.handle();
+            let generation = self.state.generation;
             self.state.configure(&qh, settings)?;
             let outcome = loop {
                 self.queue.blocking_dispatch(&mut self.state)?;
@@ -478,8 +479,10 @@ impl Wayland {
             match outcome {
                 ApplyOutcome::Succeeded => return Ok(()),
                 ApplyOutcome::Failed => bail!("compositor rejected the configuration"),
-                // Stale serial: pick up the new output state and try once more.
-                ApplyOutcome::Cancelled => self.refresh()?,
+                // Stale serial: try once more with the new output state, which has
+                // usually arrived ahead of the cancellation.
+                ApplyOutcome::Cancelled if self.state.generation == generation => self.refresh()?,
+                ApplyOutcome::Cancelled => {}
             }
         }
         bail!("configuration cancelled twice, output state keeps changing")
