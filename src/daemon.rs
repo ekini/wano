@@ -11,9 +11,13 @@ use log::{error, info, warn};
 use notify::{RecursiveMode, Watcher};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
-use crate::config::Config;
+use crate::config::{Config, Output};
 use crate::matching::{best_match, fingerprint};
 use crate::wl::{ApplyOutcome, HeadId, OutputState, Wayland};
+
+/// The connected outputs last acted on, and what the matching profile said about
+/// them.
+type Applied = (Vec<HeadId>, Option<Vec<Output>>);
 
 #[derive(Debug, Clone, Copy)]
 enum Wake {
@@ -82,7 +86,7 @@ pub fn run(path: PathBuf) -> Result<()> {
     let mut config = Config::parse(&text).with_context(|| format!("in {}", path.display()))?;
     info!("loaded {} profile(s) from {}", config.profiles.len(), path.display());
 
-    let mut applied: Option<Vec<HeadId>> = None;
+    let mut applied: Option<Applied> = None;
     let mut generation = state.generation;
     let mut evaluate = true;
 
@@ -97,8 +101,6 @@ pub fn run(path: PathBuf) -> Result<()> {
                         info!("reloaded {} profile(s)", new.profiles.len());
                         text = new_text;
                         config = new;
-                        // The config may now describe the current outputs differently.
-                        applied = None;
                         evaluate = true;
                     }
                     Err(e) => error!("keeping the previous config: {e:#}"),
@@ -141,30 +143,32 @@ fn wrote(event: &notify::Event) -> bool {
     event.kind.is_modify() || event.kind.is_create() || event.kind.is_remove()
 }
 
-/// Apply the best-matching profile, but only when the set of connected outputs
-/// differs from the last one acted on. Layout changes that leave the set intact —
-/// the arranger applying a drag, or a manual `swaymsg output` — are left alone.
+/// Apply the best-matching profile, but only when the set of connected outputs or
+/// the settings the config has for it differ from the last ones acted on. Layout
+/// changes that leave both intact — the arranger applying a drag, a manual
+/// `swaymsg output`, or saving some other profile — are left alone.
 fn apply_matching(
     state: &mut OutputState,
     qh: &wayland_client::QueueHandle<OutputState>,
     config: &Config,
-    applied: &mut Option<Vec<HeadId>>,
+    applied: &mut Option<Applied>,
 ) {
     let snapshot = state.snapshot();
     if snapshot.heads.is_empty() {
         return;
     }
-    let current = fingerprint(&snapshot.heads);
+    let matched = best_match(config, &snapshot.heads);
+    let current = (fingerprint(&snapshot.heads), matched.as_ref().map(|m| m.profile.outputs.clone()));
     if applied.as_ref() == Some(&current) {
         return;
     }
 
-    match best_match(config, &snapshot.heads) {
+    match matched {
         Some(m) => {
             let name = m.profile.name.clone();
             match m.settings(&snapshot.heads) {
                 Ok(settings) => {
-                    info!("outputs changed, applying profile {name}");
+                    info!("applying profile {name}");
                     if let Err(e) = state.configure(qh, &settings) {
                         error!("cannot apply profile {name}: {e:#}");
                         return;
@@ -182,7 +186,7 @@ fn apply_matching(
             warn!("run `wano save <name>` to remember the current arrangement");
         }
     }
-    // Either way, don't reconsider this output set until it changes again.
+    // Either way, don't reconsider this until something changes again.
     *applied = Some(current);
 }
 

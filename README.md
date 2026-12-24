@@ -110,8 +110,8 @@ which is what replaces a `hnz_other1`…`hnz_other8` family of kanshi profiles.
 `wano daemon` applies the matching profile when the *set* of connected outputs
 changes. It deliberately ignores layout changes that leave that set alone, so it
 never fights a manual `swaymsg output` or a drag in `wano-ui`. It also watches
-the config file, so saving from the GUI takes effect immediately, and reloads on
-`SIGHUP`.
+the config file, so changing the matching profile takes effect immediately —
+saving any other profile leaves the layout alone — and reloads on `SIGHUP`.
 
 Start it from the sway config:
 

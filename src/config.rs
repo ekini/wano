@@ -26,7 +26,7 @@ pub struct Profile {
 
 /// One output inside a profile. `connector`/`make`/`model`/`serial` are the match
 /// keys; every other field is a setting, and `None` means "leave as-is".
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Output {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connector: Option<String>,
