@@ -129,7 +129,8 @@ edges flush, centres in line, or centred on the whole block the other monitors
 form — so one screen below two lands exactly in the middle. While you drag, an
 amber outline shows where the drop will land and amber guides show what it will
 line up with; on release the monitor slides into place rather than jumping.
-Changing scale, mode or transform re-settles the layout the same way.
+Changing scale, mode or transform, or disabling a monitor, re-settles the layout
+the same way.
 
 Footprints are the compositor's own logical sizes — scale snapped to 120ths, the
 division truncated — because a footprint even three pixels out is a strip of one

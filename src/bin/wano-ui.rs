@@ -769,24 +769,30 @@ fn fit(area: egui::Rect, bounds: egui::Rect) -> (f32, egui::Vec2) {
 /// Pull the enabled outputs together so the layout is gapless and free of
 /// overlap: a gap is dead space the pointer cannot cross, and an overlap hides
 /// part of a screen. `moved` is the output that was just dropped, so it goes
-/// first and everything else keeps its position if it already fits.
+/// first and everything else keeps its position if it already fits. When it was
+/// disabled instead, the others close the hole it left.
 fn settle(drafts: &mut [Draft], moved: usize, sticky: f32) {
     let mut rest: Vec<usize> = (0..drafts.len()).filter(|&i| i != moved && drafts[i].enabled).collect();
-    if rest.is_empty() || !drafts[moved].enabled {
+    if rest.is_empty() {
         return;
     }
 
     // The dropped output lands against the layout as a whole, which is what lets
     // it centre on the block the others form.
-    place(drafts, moved, &rest, sticky);
+    if drafts[moved].enabled {
+        place(drafts, moved, &rest, sticky);
+    }
 
     // Then whatever the move left dangling — an output the resize cut loose, or
-    // one the drop displaced — is pulled back in, nearest first.
+    // one the drop displaced — is pulled back in, nearest first, once everything
+    // that still hangs together has been kept.
     let from = rect_of(&drafts[moved]).center();
     rest.sort_by_key(|&i| (rect_of(&drafts[i]).center() - from).length() as i32);
-    let mut placed = vec![moved];
-    for i in rest {
-        if !fits(drafts, i, &placed) {
+    let mut placed = vec![if drafts[moved].enabled { moved } else { rest.remove(0) }];
+    while !rest.is_empty() {
+        let fitting = rest.iter().position(|&i| fits(drafts, i, &placed));
+        let i = rest.remove(fitting.unwrap_or(0));
+        if fitting.is_none() {
             place(drafts, i, &placed, sticky);
         }
         placed.push(i);
@@ -802,9 +808,13 @@ fn place(drafts: &mut [Draft], i: usize, placed: &[usize], sticky: f32) {
 
 /// Whether output `i` already touches one of the outputs placed and overlaps none.
 fn fits(drafts: &[Draft], i: usize, placed: &[usize]) -> bool {
-    let a = rect_of(&drafts[i]);
+    let rects: Vec<egui::Rect> = placed.iter().map(|&p| rect_of(&drafts[p])).collect();
+    rect_fits(rect_of(&drafts[i]), &rects)
+}
+
+fn rect_fits(a: egui::Rect, others: &[egui::Rect]) -> bool {
     let mut touching = false;
-    for b in placed.iter().map(|&p| rect_of(&drafts[p])) {
+    for b in others {
         if a.shrink(0.5).intersects(b.shrink(0.5)) {
             return false;
         }
@@ -854,8 +864,8 @@ fn flush_position(drafts: &[Draft], i: usize, placed: &[usize], sticky: f32) -> 
             }));
 
         for (candidate, aligned) in candidates {
-            let rect = egui::Rect::from_min_size(candidate, size).shrink(0.5);
-            if rects.iter().any(|other| other.shrink(0.5).intersects(rect)) {
+            // The block has empty corners, so lining up with it is not enough.
+            if !rect_fits(egui::Rect::from_min_size(candidate, size), &rects) {
                 continue;
             }
             // An alignment is always the longer move, so it only ever wins with
@@ -1108,6 +1118,39 @@ mod tests {
         settle(&mut drafts, 2, 16.0);
         assert_eq!((drafts[1].x, drafts[1].y), (9000.0, 0.0));
         assert!(contiguous(&drafts));
+    }
+
+    #[test]
+    fn disabling_an_output_closes_the_gap_it_leaves() {
+        let mut drafts = vec![draft("DP-1", 0.0, 0.0), draft("DP-2", 1920.0, 0.0), draft("eDP-1", 3840.0, 0.0)];
+        drafts[1].enabled = false;
+        settle(&mut drafts, 1, 16.0);
+        assert_eq!((drafts[0].x, drafts[2].x), (0.0, 1920.0));
+        assert!(contiguous(&drafts));
+    }
+
+    #[test]
+    fn an_output_held_by_a_farther_one_is_left_alone() {
+        // DP-3 only touches the wide DP-2, whose centre is farther from DP-1.
+        let mut drafts = vec![draft("DP-1", 0.0, 0.0), draft("DP-2", 1920.0, 0.0), draft("DP-3", 1920.0, -1080.0)];
+        drafts[1].mode = Some(ModeSpec { width: 3840, height: 2160, refresh: None });
+        let before: Vec<(f32, f32)> = drafts.iter().map(|d| (d.x, d.y)).collect();
+        settle(&mut drafts, 0, 16.0);
+        assert_eq!(drafts.iter().map(|d| (d.x, d.y)).collect::<Vec<_>>(), before);
+    }
+
+    #[test]
+    fn a_drop_in_an_empty_corner_of_the_block_still_touches_an_output() {
+        let mut drafts = vec![
+            draft("DP-1", 0.0, 0.0),
+            draft("DP-2", 1920.0, 1080.0),
+            draft("DP-3", 0.0, 1080.0),
+            draft("eDP-1", 3840.0, 0.0),
+        ];
+        let before: Vec<(f32, f32)> = drafts[..3].iter().map(|d| (d.x, d.y)).collect();
+        settle(&mut drafts, 3, 16.0);
+        assert!(contiguous(&drafts));
+        assert_eq!(drafts[..3].iter().map(|d| (d.x, d.y)).collect::<Vec<_>>(), before);
     }
 
     #[test]
