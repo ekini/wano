@@ -137,7 +137,7 @@ pub fn quantized_scale(scale: f64) -> f64 {
 /// outputs placed edge to edge really overlap — a strip of one screen shows up on
 /// the other.
 pub fn logical_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
-    let steps = (quantized_scale(scale) * 120.0) as i64;
+    let steps = (quantized_scale(scale) * 120.0).round() as i64;
     let logical = |px: i32| (px as i64 * 120 / steps) as i32;
     (logical(width), logical(height))
 }
@@ -691,6 +691,8 @@ mod tests {
         assert_eq!(logical_size(1280, 720, 1.3), (984, 553));
         assert_eq!(logical_size(1280, 720, 1.7), (752, 423));
         assert_eq!(logical_size(3840, 2160, 1.6), (2400, 1350));
+        // 123 / 120 * 120 comes out just under 123.
+        assert_eq!(logical_size(1920, 1080, 1.025), (1873, 1053));
         // wl_fixed reports a configured 1.6 as 1.6015625; same output.
         assert_eq!(logical_size(3840, 2160, 1.6015625), (2400, 1350));
         assert_eq!(quantized_scale(1.6015625), 1.6);
