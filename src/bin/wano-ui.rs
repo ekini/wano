@@ -46,6 +46,7 @@ enum Request {
 enum Update {
     Heads(Vec<Head>),
     Outcome(ApplyOutcome),
+    Error(String),
 }
 
 fn main() -> Result<()> {
@@ -97,11 +98,15 @@ fn worker(
     let handle = event_loop.handle();
     WaylandSource::new(conn, queue).insert(handle.clone()).map_err(|e| e.error)?;
     handle
-        .insert_source(requests, move |event, _, state: &mut OutputState| {
-            if let channel::Event::Msg(Request::Apply(settings)) = event
-                && let Err(e) = state.configure(&qh, &settings)
-            {
-                log::error!("cannot apply: {e:#}");
+        .insert_source(requests, {
+            let (ctx, updates) = (ctx.clone(), updates.clone());
+            move |event, _, state: &mut OutputState| {
+                if let channel::Event::Msg(Request::Apply(settings)) = event
+                    && let Err(e) = state.configure(&qh, &settings)
+                {
+                    let _ = updates.send(Update::Error(format!("cannot apply: {e:#}")));
+                    ctx.request_repaint();
+                }
             }
         })
         .map_err(|e| e.error)?;
@@ -304,7 +309,10 @@ impl App {
         updates: mpsc::Receiver<Update>,
     ) -> Self {
         let drafts: Vec<Draft> = heads.iter().map(Draft::from_head).collect();
-        let config = Config::load(&path).unwrap_or_default();
+        let (config, status) = match Config::load(&path) {
+            Ok(config) => (config, String::new()),
+            Err(e) => (Config::default(), format!("{e:#}")),
+        };
         let name = best_match(&config, &heads)
             .map(|m| m.profile.name.clone())
             .unwrap_or_else(|| suggested_name(&config, &heads));
@@ -321,14 +329,17 @@ impl App {
             slides: Vec::new(),
             name,
             with_serial: true,
-            status: String::new(),
+            status,
             config,
             editing: None,
         }
     }
 
     fn reload(&mut self) {
-        self.config = Config::load(&self.path).unwrap_or_default();
+        match Config::load(&self.path) {
+            Ok(config) => self.config = config,
+            Err(e) => self.status = format!("{e:#}"),
+        }
     }
 
     fn load(&mut self, drafts: Vec<Draft>) {
@@ -385,6 +396,7 @@ impl App {
                 Update::Outcome(ApplyOutcome::Succeeded) => self.status = "applied".into(),
                 Update::Outcome(ApplyOutcome::Failed) => self.status = "the compositor rejected it".into(),
                 Update::Outcome(ApplyOutcome::Cancelled) => self.status = "cancelled, outputs changed".into(),
+                Update::Error(e) => self.status = e,
             }
         }
     }
@@ -991,6 +1003,21 @@ mod tests {
         app.revert();
         assert_eq!(app.drafts[0].x, 100.0);
         assert!(!app.applied);
+    }
+
+    #[test]
+    fn a_broken_config_and_a_failed_apply_show_in_the_status() {
+        let path = std::env::temp_dir().join(format!("wano-ui-broken-{}.toml", std::process::id()));
+        std::fs::write(&path, "[[profile]").unwrap();
+        let (tx, _rx) = channel::channel();
+        let (updates, urx) = mpsc::channel();
+        let mut app = App::new(path.clone(), vec![], tx, urx);
+        std::fs::remove_file(&path).unwrap();
+        assert!(app.status.contains("parsing config"), "{}", app.status);
+
+        updates.send(Update::Error("cannot apply".into())).unwrap();
+        app.drain();
+        assert_eq!(app.status, "cannot apply");
     }
 
     #[test]
