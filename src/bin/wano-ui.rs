@@ -15,7 +15,7 @@ use wayland_client::protocol::wl_output::Transform;
 use wano::config::{Config, Output, Profile, suggested_name};
 use wano::matching::{best_match, describes, match_profile};
 use wano::wl::{
-    ApplyOutcome, Head, HeadId, ModeSpec, OutputSetting, OutputState, Snapshot, TRANSFORMS, Wayland, logical_size,
+    ApplyOutcome, Head, HeadId, ModeSpec, OutputSetting, OutputState, TRANSFORMS, Wayland, logical_size,
     quantized_scale, rotated, transform_from_name, transform_name,
 };
 
@@ -46,6 +46,7 @@ enum Request {
 enum Update {
     Heads(Vec<Head>),
     Outcome(ApplyOutcome),
+    Error(String),
 }
 
 fn main() -> Result<()> {
@@ -97,11 +98,15 @@ fn worker(
     let handle = event_loop.handle();
     WaylandSource::new(conn, queue).insert(handle.clone()).map_err(|e| e.error)?;
     handle
-        .insert_source(requests, move |event, _, state: &mut OutputState| {
-            if let channel::Event::Msg(Request::Apply(settings)) = event
-                && let Err(e) = state.configure(&qh, &settings)
-            {
-                log::error!("cannot apply: {e:#}");
+        .insert_source(requests, {
+            let (ctx, updates) = (ctx.clone(), updates.clone());
+            move |event, _, state: &mut OutputState| {
+                if let channel::Event::Msg(Request::Apply(settings)) = event
+                    && let Err(e) = state.configure(&qh, &settings)
+                {
+                    let _ = updates.send(Update::Error(format!("cannot apply: {e:#}")));
+                    ctx.request_repaint();
+                }
             }
         })
         .map_err(|e| e.error)?;
@@ -185,14 +190,47 @@ impl Draft {
                 .find(|h| h.id == self.id)
                 .map_or_else(Output::default, |h| Output::keys(&h.id, with_serial)),
         };
-        Output {
+        let mut output = Output {
             enabled: self.enabled,
-            position: Some([self.x.round() as i32, self.y.round() as i32]),
+            position: Some(self.position()),
             scale: Some((self.scale * 1000.0).round() / 1000.0),
             mode: self.mode.map(|m| m.to_string()),
             transform: Some(transform_name(self.transform).to_string()),
             ..keys
+        };
+        // Settings nobody edited stay as they were written, absent ones included.
+        if let Some(entry) = &self.keys {
+            let loaded = Self::from_output(entry);
+            if self.position() == loaded.position() {
+                output.position = entry.position;
+            }
+            if self.scale == loaded.scale {
+                output.scale = entry.scale;
+            }
+            if self.mode == loaded.mode {
+                output.mode = entry.mode.clone();
+            }
+            if self.transform == loaded.transform {
+                output.transform = entry.transform.clone();
+            }
         }
+        output
+    }
+
+    fn position(&self) -> [i32; 2] {
+        [self.x.round() as i32, self.y.round() as i32]
+    }
+
+    /// Whether this moved from where its profile entry puts it.
+    fn moved(&self) -> bool {
+        self.keys.as_ref().is_some_and(|k| Self::from_output(k).position() != self.position())
+    }
+
+    /// Whether this is how the head is configured now, i.e. there is no edit to lose.
+    fn is_live(&self, head: &Head) -> bool {
+        let live = Self::from_head(head);
+        let layout = |d: &Self| (d.x.round(), d.y.round(), quantized_scale(d.scale), d.mode, d.transform);
+        self.id == live.id && self.enabled == live.enabled && (!self.enabled || layout(self) == layout(&live))
     }
 
     /// The live head this output stands for, if one is connected.
@@ -243,8 +281,10 @@ struct App {
     requests: channel::Sender<Request>,
     updates: mpsc::Receiver<Update>,
     heads: Vec<Head>,
-    /// State at launch, for Revert.
+    /// State before this GUI first applied anything, for Revert.
     base: Vec<Draft>,
+    /// Whether this GUI has applied anything since `base` was taken.
+    applied: bool,
     drafts: Vec<Draft>,
     selected: usize,
     /// Zoom and pan of the canvas, held still while something is being dragged.
@@ -269,34 +309,42 @@ impl App {
         updates: mpsc::Receiver<Update>,
     ) -> Self {
         let drafts: Vec<Draft> = heads.iter().map(Draft::from_head).collect();
-        let config = Config::load(&path).unwrap_or_default();
+        let (config, status) = match Config::load(&path) {
+            Ok(config) => (config, String::new()),
+            Err(e) => (Config::default(), format!("{e:#}")),
+        };
         let name = best_match(&config, &heads)
             .map(|m| m.profile.name.clone())
-            .unwrap_or_else(|| suggested_name(&Snapshot { serial: 0, heads: heads.clone() }));
+            .unwrap_or_else(|| suggested_name(&config, &heads));
         Self {
             path,
             requests,
             updates,
             heads,
             base: drafts.clone(),
+            applied: false,
             drafts,
             selected: 0,
             view: None,
             slides: Vec::new(),
             name,
             with_serial: true,
-            status: String::new(),
+            status,
             config,
             editing: None,
         }
     }
 
     fn reload(&mut self) {
-        self.config = Config::load(&self.path).unwrap_or_default();
+        match Config::load(&self.path) {
+            Ok(config) => self.config = config,
+            Err(e) => self.status = format!("{e:#}"),
+        }
     }
 
     fn load(&mut self, drafts: Vec<Draft>) {
         self.base = drafts.clone();
+        self.applied = false;
         self.drafts = drafts;
         self.slides.clear();
         self.selected = 0;
@@ -316,7 +364,7 @@ impl App {
         self.editing = None;
         self.name = best_match(&self.config, &self.heads)
             .map(|m| m.profile.name.clone())
-            .unwrap_or_else(|| suggested_name(&Snapshot { serial: 0, heads: self.heads.clone() }));
+            .unwrap_or_else(|| suggested_name(&self.config, &self.heads));
         self.with_serial = true;
         self.load(self.heads.iter().map(Draft::from_head).collect());
     }
@@ -325,21 +373,30 @@ impl App {
         while let Ok(update) = self.updates.try_recv() {
             match update {
                 Update::Heads(heads) => {
-                    // Keep the edits in progress unless the outputs themselves changed.
-                    let same: Vec<&HeadId> = heads.iter().map(|h| &h.id).collect();
-                    if self.editing.is_none()
-                        && (self.drafts.len() != heads.len() || !self.drafts.iter().all(|d| same.contains(&&d.id)))
-                    {
-                        self.drafts = heads.iter().map(Draft::from_head).collect();
-                        self.base = self.drafts.clone();
-                        self.slides.clear();
-                        self.selected = 0;
-                    }
+                    // Follow the live layout, but keep the edits in progress unless
+                    // the outputs themselves changed.
+                    let unedited = self.drafts.iter().all(|d| self.heads.iter().any(|h| d.is_live(h)));
                     self.heads = heads;
+                    if self.editing.is_some() {
+                        continue;
+                    }
+                    let same: Vec<&HeadId> = self.heads.iter().map(|h| &h.id).collect();
+                    if self.drafts.len() != same.len() || !self.drafts.iter().all(|d| same.contains(&&d.id)) {
+                        self.edit_live();
+                        continue;
+                    }
+                    let live: Vec<Draft> = self.heads.iter().map(Draft::from_head).collect();
+                    if !self.applied {
+                        self.base = live.clone();
+                    }
+                    if unedited {
+                        self.drafts = live;
+                    }
                 }
                 Update::Outcome(ApplyOutcome::Succeeded) => self.status = "applied".into(),
                 Update::Outcome(ApplyOutcome::Failed) => self.status = "the compositor rejected it".into(),
                 Update::Outcome(ApplyOutcome::Cancelled) => self.status = "cancelled, outputs changed".into(),
+                Update::Error(e) => self.status = e,
             }
         }
     }
@@ -357,11 +414,21 @@ impl App {
         };
         match settings {
             Ok(settings) => {
+                self.applied = true;
                 if self.requests.send(Request::Apply(settings)).is_err() {
                     self.status = "the wayland connection is gone".into();
                 }
             }
             Err(e) => self.status = format!("{e:#}"),
+        }
+    }
+
+    /// Drop the edits. Only the live layout is applied again: a saved profile
+    /// may not have been applied in the first place.
+    fn revert(&mut self) {
+        self.drafts = self.base.clone();
+        if self.editing.is_none() {
+            self.apply();
         }
     }
 
@@ -374,9 +441,11 @@ impl App {
     }
 
     fn delete(&mut self, name: &str) {
-        let mut config = self.config.clone();
-        config.remove(name);
-        self.status = match config.save(&self.path) {
+        let removed = Config::load(&self.path).and_then(|mut config| {
+            config.remove(name);
+            config.save(&self.path)
+        });
+        self.status = match removed {
             Ok(()) => format!("deleted profile {name}"),
             Err(e) => format!("{e:#}"),
         };
@@ -387,10 +456,14 @@ impl App {
     }
 
     fn profile(&self) -> Profile {
-        Profile {
-            name: self.name.trim().to_string(),
-            outputs: self.drafts.iter().map(|d| d.to_output(&self.heads, self.with_serial)).collect(),
+        let mut outputs: Vec<Output> = self.drafts.iter().map(|d| d.to_output(&self.heads, self.with_serial)).collect();
+        // Positions only mean something together: once one is arranged, pin them all.
+        if self.drafts.iter().any(Draft::moved) {
+            for (output, draft) in outputs.iter_mut().zip(&self.drafts) {
+                output.position = Some(draft.position());
+            }
         }
+        Profile { name: self.name.trim().to_string(), outputs }
     }
 
     fn write_profile(&mut self) -> Result<()> {
@@ -473,8 +546,7 @@ impl App {
                 self.apply();
             }
             if ui.button("Revert").clicked() {
-                self.drafts = self.base.clone();
-                self.apply();
+                self.revert();
             }
         });
 
@@ -709,24 +781,30 @@ fn fit(area: egui::Rect, bounds: egui::Rect) -> (f32, egui::Vec2) {
 /// Pull the enabled outputs together so the layout is gapless and free of
 /// overlap: a gap is dead space the pointer cannot cross, and an overlap hides
 /// part of a screen. `moved` is the output that was just dropped, so it goes
-/// first and everything else keeps its position if it already fits.
+/// first and everything else keeps its position if it already fits. When it was
+/// disabled instead, the others close the hole it left.
 fn settle(drafts: &mut [Draft], moved: usize, sticky: f32) {
     let mut rest: Vec<usize> = (0..drafts.len()).filter(|&i| i != moved && drafts[i].enabled).collect();
-    if rest.is_empty() || !drafts[moved].enabled {
+    if rest.is_empty() {
         return;
     }
 
     // The dropped output lands against the layout as a whole, which is what lets
     // it centre on the block the others form.
-    place(drafts, moved, &rest, sticky);
+    if drafts[moved].enabled {
+        place(drafts, moved, &rest, sticky);
+    }
 
     // Then whatever the move left dangling — an output the resize cut loose, or
-    // one the drop displaced — is pulled back in, nearest first.
+    // one the drop displaced — is pulled back in, nearest first, once everything
+    // that still hangs together has been kept.
     let from = rect_of(&drafts[moved]).center();
     rest.sort_by_key(|&i| (rect_of(&drafts[i]).center() - from).length() as i32);
-    let mut placed = vec![moved];
-    for i in rest {
-        if !fits(drafts, i, &placed) {
+    let mut placed = vec![if drafts[moved].enabled { moved } else { rest.remove(0) }];
+    while !rest.is_empty() {
+        let fitting = rest.iter().position(|&i| fits(drafts, i, &placed));
+        let i = rest.remove(fitting.unwrap_or(0));
+        if fitting.is_none() {
             place(drafts, i, &placed, sticky);
         }
         placed.push(i);
@@ -742,9 +820,13 @@ fn place(drafts: &mut [Draft], i: usize, placed: &[usize], sticky: f32) {
 
 /// Whether output `i` already touches one of the outputs placed and overlaps none.
 fn fits(drafts: &[Draft], i: usize, placed: &[usize]) -> bool {
-    let a = rect_of(&drafts[i]);
+    let rects: Vec<egui::Rect> = placed.iter().map(|&p| rect_of(&drafts[p])).collect();
+    rect_fits(rect_of(&drafts[i]), &rects)
+}
+
+fn rect_fits(a: egui::Rect, others: &[egui::Rect]) -> bool {
     let mut touching = false;
-    for b in placed.iter().map(|&p| rect_of(&drafts[p])) {
+    for b in others {
         if a.shrink(0.5).intersects(b.shrink(0.5)) {
             return false;
         }
@@ -794,8 +876,8 @@ fn flush_position(drafts: &[Draft], i: usize, placed: &[usize], sticky: f32) -> 
             }));
 
         for (candidate, aligned) in candidates {
-            let rect = egui::Rect::from_min_size(candidate, size).shrink(0.5);
-            if rects.iter().any(|other| other.shrink(0.5).intersects(rect)) {
+            // The block has empty corners, so lining up with it is not enough.
+            if !rect_fits(egui::Rect::from_min_size(candidate, size), &rects) {
                 continue;
             }
             // An alignment is always the longer move, so it only ever wins with
@@ -871,6 +953,90 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn head_at(x: i32) -> Head {
+        let mode = wano::wl::Mode { width: 1920, height: 1080, refresh: 60_000, preferred: true };
+        Head {
+            id: HeadId { connector: "DP-1".into(), ..HeadId::default() },
+            description: String::new(),
+            modes: vec![mode],
+            enabled: true,
+            current_mode: Some(mode),
+            position: (x, 0),
+            scale: 1.0,
+            transform: Transform::Normal,
+        }
+    }
+
+    #[test]
+    fn the_live_view_follows_outside_changes_but_keeps_edits() {
+        let (tx, _rx) = channel::channel();
+        let (updates, urx) = mpsc::channel();
+        let mut app = App::new("/nonexistent/config.toml".into(), vec![head_at(0)], tx, urx);
+        let heads = |app: &mut App, x| {
+            updates.send(Update::Heads(vec![head_at(x)])).unwrap();
+            app.drain();
+        };
+
+        heads(&mut app, 100);
+        assert_eq!((app.drafts[0].x, app.base[0].x), (100.0, 100.0));
+
+        app.drafts[0].x = 200.0;
+        heads(&mut app, 300);
+        assert_eq!((app.drafts[0].x, app.base[0].x), (200.0, 300.0));
+
+        // Its own change is not what Revert goes back to.
+        app.apply();
+        heads(&mut app, 200);
+        assert_eq!((app.drafts[0].x, app.base[0].x), (200.0, 300.0));
+        heads(&mut app, 400);
+        assert_eq!((app.drafts[0].x, app.base[0].x), (400.0, 300.0));
+    }
+
+    #[test]
+    fn reverting_a_saved_profile_leaves_the_outputs_alone() {
+        let (tx, _rx) = channel::channel();
+        let (_utx, urx) = mpsc::channel();
+        let mut app = App::new("/nonexistent/config.toml".into(), vec![head_at(0)], tx, urx);
+        app.config.upsert(Profile { name: "desk".into(), outputs: vec![Output::from_head(&head_at(100), true)] });
+        app.edit("desk");
+        app.drafts[0].x = 500.0;
+        app.revert();
+        assert_eq!(app.drafts[0].x, 100.0);
+        assert!(!app.applied);
+    }
+
+    #[test]
+    fn a_broken_config_and_a_failed_apply_show_in_the_status() {
+        let path = std::env::temp_dir().join(format!("wano-ui-broken-{}.toml", std::process::id()));
+        std::fs::write(&path, "[[profile]").unwrap();
+        let (tx, _rx) = channel::channel();
+        let (updates, urx) = mpsc::channel();
+        let mut app = App::new(path.clone(), vec![], tx, urx);
+        std::fs::remove_file(&path).unwrap();
+        assert!(app.status.contains("parsing config"), "{}", app.status);
+
+        updates.send(Update::Error("cannot apply".into())).unwrap();
+        app.drain();
+        assert_eq!(app.status, "cannot apply");
+    }
+
+    #[test]
+    fn deleting_keeps_profiles_saved_since_the_gui_loaded() {
+        let dir = std::env::temp_dir().join(format!("wano-ui-delete-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let profile = |name: &str| Profile { name: name.into(), outputs: vec![] };
+        let mut config = Config { profiles: vec![profile("a"), profile("b")] };
+        config.save(&path).unwrap();
+        let (tx, _rx) = channel::channel();
+        let (_utx, urx) = mpsc::channel();
+        let mut app = App::new(path.clone(), vec![], tx, urx);
+        config.upsert(profile("new"));
+        config.save(&path).unwrap();
+        app.delete("a");
+        assert_eq!(app.config.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["b", "new"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_profile_entry_round_trips_through_a_draft() {
         let entry = Output {
@@ -892,6 +1058,30 @@ mod tests {
         assert_eq!(back.mode, entry.mode);
         assert_eq!(back.transform, entry.transform);
         assert!(draft.to_output(&[], false).serial.is_none());
+    }
+
+    #[test]
+    fn settings_a_profile_leaves_out_stay_out_unless_edited() {
+        let entry = |connector: &str| Output {
+            connector: Some(connector.into()),
+            enabled: true,
+            mode: Some("nonsense".into()),
+            ..Output::default()
+        };
+        let (tx, _rx) = channel::channel();
+        let (_utx, urx) = mpsc::channel();
+        let mut app = App::new("/nonexistent/config.toml".into(), vec![], tx, urx);
+        let entries = vec![entry("DP-1"), entry("DP-2")];
+        app.config.upsert(Profile { name: "desk".into(), outputs: entries.clone() });
+        app.edit("desk");
+        assert_eq!(app.profile().outputs, entries);
+
+        app.drafts[0].scale = 2.0;
+        app.drafts[1].x = 960.0;
+        let outputs = app.profile().outputs;
+        assert_eq!((outputs[0].scale, outputs[1].scale), (Some(2.0), None));
+        assert_eq!((outputs[0].position, outputs[1].position), (Some([0, 0]), Some([960, 0])));
+        assert!(outputs[0].transform.is_none());
     }
 
     /// Every enabled output shares an edge with another one, and none overlap.
@@ -955,6 +1145,39 @@ mod tests {
         settle(&mut drafts, 2, 16.0);
         assert_eq!((drafts[1].x, drafts[1].y), (9000.0, 0.0));
         assert!(contiguous(&drafts));
+    }
+
+    #[test]
+    fn disabling_an_output_closes_the_gap_it_leaves() {
+        let mut drafts = vec![draft("DP-1", 0.0, 0.0), draft("DP-2", 1920.0, 0.0), draft("eDP-1", 3840.0, 0.0)];
+        drafts[1].enabled = false;
+        settle(&mut drafts, 1, 16.0);
+        assert_eq!((drafts[0].x, drafts[2].x), (0.0, 1920.0));
+        assert!(contiguous(&drafts));
+    }
+
+    #[test]
+    fn an_output_held_by_a_farther_one_is_left_alone() {
+        // DP-3 only touches the wide DP-2, whose centre is farther from DP-1.
+        let mut drafts = vec![draft("DP-1", 0.0, 0.0), draft("DP-2", 1920.0, 0.0), draft("DP-3", 1920.0, -1080.0)];
+        drafts[1].mode = Some(ModeSpec { width: 3840, height: 2160, refresh: None });
+        let before: Vec<(f32, f32)> = drafts.iter().map(|d| (d.x, d.y)).collect();
+        settle(&mut drafts, 0, 16.0);
+        assert_eq!(drafts.iter().map(|d| (d.x, d.y)).collect::<Vec<_>>(), before);
+    }
+
+    #[test]
+    fn a_drop_in_an_empty_corner_of_the_block_still_touches_an_output() {
+        let mut drafts = vec![
+            draft("DP-1", 0.0, 0.0),
+            draft("DP-2", 1920.0, 1080.0),
+            draft("DP-3", 0.0, 1080.0),
+            draft("eDP-1", 3840.0, 0.0),
+        ];
+        let before: Vec<(f32, f32)> = drafts[..3].iter().map(|d| (d.x, d.y)).collect();
+        settle(&mut drafts, 3, 16.0);
+        assert!(contiguous(&drafts));
+        assert_eq!(drafts[..3].iter().map(|d| (d.x, d.y)).collect::<Vec<_>>(), before);
     }
 
     #[test]

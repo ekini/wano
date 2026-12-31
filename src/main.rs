@@ -88,9 +88,8 @@ fn save(path: &std::path::Path, name: Option<String>, with_serial: bool) -> Resu
     if snapshot.heads.is_empty() {
         bail!("no outputs connected");
     }
-    let name = name.unwrap_or_else(|| suggested_name(&snapshot));
-
     let mut config = Config::load(path)?;
+    let name = name.unwrap_or_else(|| suggested_name(&config, &snapshot.heads));
     let replaced = config.profile(&name).is_some();
     config.upsert(profile_from_snapshot(&name, &snapshot, with_serial));
     config.save(path)?;

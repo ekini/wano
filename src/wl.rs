@@ -137,7 +137,7 @@ pub fn quantized_scale(scale: f64) -> f64 {
 /// outputs placed edge to edge really overlap — a strip of one screen shows up on
 /// the other.
 pub fn logical_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
-    let steps = (quantized_scale(scale) * 120.0) as i64;
+    let steps = (quantized_scale(scale) * 120.0).round() as i64;
     let logical = |px: i32| (px as i64 * 120 / steps) as i32;
     (logical(width), logical(height))
 }
@@ -280,6 +280,9 @@ pub struct OutputState {
     serial: u32,
     /// Bumped on every `done` event, i.e. once per complete output-state update.
     pub generation: u64,
+    /// Bumped whenever an output connects, so a replug shows even when the same
+    /// outputs come back.
+    pub arrivals: u64,
     pending_config: Option<ZwlrOutputConfigurationV1>,
     apply_outcome: Option<ApplyOutcome>,
 }
@@ -468,6 +471,7 @@ impl Wayland {
     pub fn apply(&mut self, settings: &[OutputSetting]) -> Result<()> {
         for _ in 0..2 {
             let qh = self.queue.handle();
+            let generation = self.state.generation;
             self.state.configure(&qh, settings)?;
             let outcome = loop {
                 self.queue.blocking_dispatch(&mut self.state)?;
@@ -478,8 +482,10 @@ impl Wayland {
             match outcome {
                 ApplyOutcome::Succeeded => return Ok(()),
                 ApplyOutcome::Failed => bail!("compositor rejected the configuration"),
-                // Stale serial: pick up the new output state and try once more.
-                ApplyOutcome::Cancelled => self.refresh()?,
+                // Stale serial: try once more with the new output state, which has
+                // usually arrived ahead of the cancellation.
+                ApplyOutcome::Cancelled if self.state.generation == generation => self.refresh()?,
+                ApplyOutcome::Cancelled => {}
             }
         }
         bail!("configuration cancelled twice, output state keeps changing")
@@ -516,6 +522,7 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for OutputState {
     ) {
         match event {
             zwlr_output_manager_v1::Event::Head { head } => {
+                state.arrivals += 1;
                 state.head_order.push(head.id());
                 state.heads.insert(head.id(), RawHead::new(head));
             }
@@ -684,6 +691,8 @@ mod tests {
         assert_eq!(logical_size(1280, 720, 1.3), (984, 553));
         assert_eq!(logical_size(1280, 720, 1.7), (752, 423));
         assert_eq!(logical_size(3840, 2160, 1.6), (2400, 1350));
+        // 123 / 120 * 120 comes out just under 123.
+        assert_eq!(logical_size(1920, 1080, 1.025), (1873, 1053));
         // wl_fixed reports a configured 1.6 as 1.6015625; same output.
         assert_eq!(logical_size(3840, 2160, 1.6015625), (2400, 1350));
         assert_eq!(quantized_scale(1.6015625), 1.6);

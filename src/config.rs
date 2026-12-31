@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::matching::match_profile;
 use crate::wl::{
     Head, HeadId, ModeSpec, OutputSetting, Snapshot, UNKNOWN, quantized_scale, transform_from_name, transform_name,
 };
@@ -26,7 +27,7 @@ pub struct Profile {
 
 /// One output inside a profile. `connector`/`make`/`model`/`serial` are the match
 /// keys; every other field is a setting, and `None` means "leave as-is".
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Output {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connector: Option<String>,
@@ -80,10 +81,12 @@ impl Config {
         Self::parse(&Self::read(path)?).with_context(|| format!("in {}", path.display()))
     }
 
-    /// Write via a temporary file so a reader never sees a half-written config.
+    /// Write via a temporary file so a reader never sees a half-written config. A
+    /// symlinked config is written where it points, so the link survives.
     pub fn save(&self, path: &Path) -> Result<()> {
         // Not to_string_pretty: that explodes `position` across four lines.
         let text = toml::to_string(self).context("serializing config")?;
+        let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
@@ -180,10 +183,10 @@ pub fn profile_from_snapshot(name: &str, snapshot: &Snapshot, with_serial: bool)
     }
 }
 
-/// A stable, readable name for the current set of outputs, e.g. `p2723qe-edp-1`.
-pub fn suggested_name(snapshot: &Snapshot) -> String {
-    let mut parts: Vec<String> = snapshot
-        .heads
+/// A stable, readable name for the current set of outputs, e.g. `p2723qe-edp-1`,
+/// numbered when a profile for other outputs already has it.
+pub fn suggested_name(config: &Config, heads: &[Head]) -> String {
+    let mut parts: Vec<String> = heads
         .iter()
         .map(|h| {
             let raw = if is_internal(&h.id.connector) || h.id.model.is_empty() || h.id.model == UNKNOWN {
@@ -200,7 +203,14 @@ pub fn suggested_name(snapshot: &Snapshot) -> String {
         .filter(|s| !s.is_empty())
         .collect();
     parts.sort();
-    if parts.is_empty() { "profile".to_string() } else { parts.join("_") }
+    let base = if parts.is_empty() { "profile".to_string() } else { parts.join("_") };
+    let mut name = base.clone();
+    let mut n = 1;
+    while config.profile(&name).is_some_and(|p| match_profile(p, heads).is_none()) {
+        n += 1;
+        name = format!("{base}-{n}");
+    }
+    name
 }
 
 #[cfg(test)]
@@ -276,6 +286,19 @@ mod tests {
     }
 
     #[test]
+    fn saving_keeps_a_symlinked_config_a_symlink() {
+        let dir = std::env::temp_dir().join(format!("wano-symlink-{}", std::process::id()));
+        fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let (link, target) = (dir.join("config.toml"), dir.join("dotfiles/wano.toml"));
+        fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink("dotfiles/wano.toml", &link).unwrap();
+        Config { profiles: vec![Profile { name: "a".into(), outputs: vec![] }] }.save(&link).unwrap();
+        assert!(link.is_symlink());
+        assert!(Config::load(&target).unwrap().profile("a").is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn upsert_replaces_in_place() {
         let mut config = Config {
             profiles: vec![
@@ -304,10 +327,16 @@ mod tests {
 
     #[test]
     fn suggested_name_is_stable_and_slugged() {
-        let snapshot = Snapshot {
-            serial: 1,
-            heads: vec![head("eDP-1", "x", "y", "z"), head("DP-2", "Dell Inc.", "DELL P2723QE", "7HD1XY3")],
-        };
-        assert_eq!(suggested_name(&snapshot), "dell-p2723qe_edp-1");
+        let heads = [head("eDP-1", "x", "y", "z"), head("DP-2", "Dell Inc.", "DELL P2723QE", "7HD1XY3")];
+        assert_eq!(suggested_name(&Config::default(), &heads), "dell-p2723qe_edp-1");
+    }
+
+    #[test]
+    fn suggested_name_does_not_take_another_desk_s_profile() {
+        let desk = |serial| vec![head("DP-2", "Dell Inc.", "DELL P2723QE", serial)];
+        let mut config = Config::default();
+        config.upsert(profile_from_snapshot("dell-p2723qe", &Snapshot { serial: 1, heads: desk("A") }, true));
+        assert_eq!(suggested_name(&config, &desk("A")), "dell-p2723qe");
+        assert_eq!(suggested_name(&config, &desk("B")), "dell-p2723qe-2");
     }
 }

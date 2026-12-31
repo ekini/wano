@@ -110,8 +110,8 @@ which is what replaces a `hnz_other1`…`hnz_other8` family of kanshi profiles.
 `wano daemon` applies the matching profile when the *set* of connected outputs
 changes. It deliberately ignores layout changes that leave that set alone, so it
 never fights a manual `swaymsg output` or a drag in `wano-ui`. It also watches
-the config file, so saving from the GUI takes effect immediately, and reloads on
-`SIGHUP`.
+the config file, so changing the matching profile takes effect immediately —
+saving any other profile leaves the layout alone — and reloads on `SIGHUP`.
 
 Start it from the sway config:
 
@@ -129,20 +129,21 @@ edges flush, centres in line, or centred on the whole block the other monitors
 form — so one screen below two lands exactly in the middle. While you drag, an
 amber outline shows where the drop will land and amber guides show what it will
 line up with; on release the monitor slides into place rather than jumping.
-Changing scale, mode or transform re-settles the layout the same way.
+Changing scale, mode or transform, or disabling a monitor, re-settles the layout
+the same way.
 
 Footprints are the compositor's own logical sizes — scale snapped to 120ths, the
 division truncated — because a footprint even three pixels out is a strip of one
 screen showing up on the other. The side panel sets
 enable/disable, scale, mode and transform for the selected output. `Apply`
-changes the live layout, `Revert` puts back the layout from when the GUI
-started, `Save profile` writes the profile.
+changes the live layout, `Revert` puts back the layout from before the GUI
+changed it, `Save profile` writes the profile.
 
 The `Profiles` list shows every profile in the config, ticking the ones that
 fit the connected outputs. Click one to edit it in the canvas — even a profile
 for a desk you are not at — and `Save profile` writes it back (under a new
-name renames it); `Apply` works when it describes the connected outputs. `Back
-to live` returns to the outputs as they are; the bin deletes a profile.
+name renames it); `Apply` works when it describes the connected outputs, and
+`Revert` only drops the edits, leaving the outputs alone. `Back to live` returns to the outputs as they are; the bin deletes a profile.
 
 ## Migrating from kanshi + sway `output` directives
 
